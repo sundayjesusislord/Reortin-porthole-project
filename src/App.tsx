@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ChangeEvent, FormEvent } from 'react'
+import { isSupabaseConfigured, supabase } from './lib/supabase'
+import StaffDashboard from './StaffDashboard'
 import './App.css'
 
 type ReportCategory =
@@ -12,17 +14,15 @@ type ReportCategory =
   | 'Other'
 
 type Report = {
-  id: number
+  id: string
   category: ReportCategory
   location: string
   description: string
   severity: 'Low' | 'Medium' | 'High'
-  createdAt: string
-  image?: string
-  imageType?: string
 }
 
 const maxImageSize = 2 * 1024 * 1024
+const maxVideoSize = 50 * 1024 * 1024
 const minRecordingSeconds = 5
 
 function getVideoDuration(file: File): Promise<number> {
@@ -68,6 +68,10 @@ function normalizeMediaDataUrl(data: string, type: string): string {
 }
 
 function App() {
+  return window.location.pathname === '/staff' ? <StaffDashboard /> : <ReportForm />
+}
+
+function ReportForm() {
   const cameraVideoRef = useRef<HTMLVideoElement>(null)
   const recorderRef = useRef<MediaRecorder | null>(null)
   const recordingChunksRef = useRef<Blob[]>([])
@@ -89,6 +93,7 @@ function App() {
   const [recordingSeconds, setRecordingSeconds] = useState(0)
   const [submissionMessage, setSubmissionMessage] = useState('')
   const [submissionError, setSubmissionError] = useState('')
+  const [isSubmitting, setIsSubmitting] = useState(false)
 
   useEffect(() => {
     if (cameraVideoRef.current && cameraStream) {
@@ -108,14 +113,18 @@ function App() {
       return
     }
     if (file.type.startsWith('image/') && file.size > maxImageSize) {
-      setImageError('Choose an image smaller than 2 MB.')
+      setImageError('Choose an image smaller than 5 MB.')
       return
     }
     if (file.type.startsWith('video/')) {
+      if (file.size > maxVideoSize) {
+        setImageError('Choose a video smaller than 50 MB.')
+        return
+      }
       try {
         const duration = await getVideoDuration(file)
         if (duration < minRecordingSeconds) {
-          setImageError('Choose or record a video that is at least 5 seconds long.')
+          setImageError('Record a video that is at least 5 seconds long.')
           return
         }
       } catch {
@@ -224,20 +233,24 @@ function App() {
         if (!discardRecordingRef.current && recordingChunksRef.current.length > 0) {
           const type = (recorder.mimeType || 'video/webm').split(';')[0]
           const blob = new Blob(recordingChunksRef.current, { type })
-          try {
-            const reader = new FileReader()
-            const data = await new Promise<string>((resolve, reject) => {
-              reader.onload = () => {
-                if (typeof reader.result === 'string') resolve(reader.result)
-                else reject(new Error('Could not read the recorded video.'))
-              }
-              reader.onerror = () => reject(reader.error ?? new Error('Could not read the recorded video.'))
-              reader.readAsDataURL(blob)
-            })
-            setAttachment({ data, type })
-            setImageError('')
-          } catch {
-            setImageError('The recorded video could not be loaded. Please try again.')
+          if (blob.size > maxVideoSize) {
+            setImageError('The recorded video is larger than 50 MB. Record a shorter clip and try again.')
+          } else {
+            try {
+              const reader = new FileReader()
+              const data = await new Promise<string>((resolve, reject) => {
+                reader.onload = () => {
+                  if (typeof reader.result === 'string') resolve(reader.result)
+                  else reject(new Error('Could not read the recorded video.'))
+                }
+                reader.onerror = () => reject(reader.error ?? new Error('Could not read the recorded video.'))
+                reader.readAsDataURL(blob)
+              })
+              setAttachment({ data, type })
+              setImageError('')
+            } catch {
+              setImageError('The recorded video could not be loaded. Please try again.')
+            }
           }
         }
         recordingChunksRef.current = []
@@ -263,34 +276,68 @@ function App() {
     recorderRef.current?.stop()
   }
 
-  function submitReport(event: FormEvent<HTMLFormElement>) {
+  async function submitReport(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!location.trim()) return
+    if (!location.trim() || isSubmitting) return
 
-    const report: Report = {
-        id: Date.now(),
+    setSubmissionMessage('')
+    setSubmissionError('')
+    setIsSubmitting(true)
+    const reportId = crypto.randomUUID()
+    let mediaPath: string | null = null
+
+    try {
+      if (!supabase) {
+        throw new Error('Backend is not configured. Add the Supabase project URL and publishable key to .env.local.')
+      }
+
+      if (attachment) {
+        const response = await fetch(attachment.data)
+        if (!response.ok) throw new Error('Could not prepare the attached media for upload.')
+        const mediaBlob = await response.blob()
+        const maxSize = attachment.type.startsWith('image/') ? maxImageSize : maxVideoSize
+        if (mediaBlob.size > maxSize) {
+          throw new Error(attachment.type.startsWith('image/')
+            ? 'Choose an image smaller than 2 MB.'
+            : 'Choose a video smaller than 50 MB.')
+        }
+
+        const extension = attachment.type.split('/')[1]?.replace(/[^a-zA-Z0-9]/g, '') || 'bin'
+        mediaPath = `reports/${reportId}.${extension}`
+        const { error: uploadError } = await supabase.storage
+          .from('report-media')
+          .upload(mediaPath, mediaBlob, { contentType: attachment.type, upsert: false })
+        if (uploadError) throw new Error(`Attachment upload failed: ${uploadError.message}`)
+      }
+
+      const report: Report = {
+        id: reportId,
         category,
         location: location.trim(),
         description: description.trim() || 'No additional details provided.',
         severity,
-        createdAt: new Date().toISOString(),
-        image: attachment?.data,
-        imageType: attachment?.type,
       }
-    try {
-      const saved = localStorage.getItem('community-reports')
-      const existingReports: Report[] = saved ? JSON.parse(saved) : []
-      localStorage.setItem('community-reports', JSON.stringify([report, ...existingReports]))
-      setSubmissionMessage('Report saved successfully in this browser. It has not been delivered to staff because this app is not connected to a server.')
-      setSubmissionError('')
+      const { error: reportError } = await supabase.from('reports').insert({
+        ...report,
+        media_path: mediaPath,
+        media_type: attachment?.type ?? null,
+      })
+      if (reportError) {
+        const cleanupNote = mediaPath ? ' The uploaded attachment may need cleanup.' : ''
+        throw new Error(`The report could not be saved: ${reportError.message}.${cleanupNote}`)
+      }
+
+      setSubmissionMessage('Report received successfully by the reporting system. Staff notifications are not configured.')
       setLocation('')
       setDescription('')
       setSeverity('Medium')
       setAttachment(undefined)
       setImageError('')
-    } catch {
-      setSubmissionError('This browser could not save the report. Try again after freeing browser storage.')
-      setSubmissionMessage('')
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'An unexpected error occurred.'
+      setSubmissionError(`Could not submit report. ${reason}`)
+    } finally {
+      setIsSubmitting(false)
     }
   }
 
@@ -307,6 +354,7 @@ function App() {
           <span className="brand-mark" aria-hidden="true">C</span>
           <span>Civic Report</span>
         </a>
+        <a className="staff-entry" href="/staff">Staff sign in</a>
       </nav>
 
       <section className="hero-panel">
@@ -361,6 +409,7 @@ function App() {
                 value={location}
                 onChange={(event) => setLocation(event.target.value)}
                 placeholder="Street, landmark or area"
+                maxLength={500}
                 required
               />
             </label>
@@ -384,13 +433,14 @@ function App() {
               onChange={(event) => setDescription(event.target.value)}
               placeholder="Describe the issue and any useful details..."
               rows={4}
+              maxLength={5000}
             />
           </label>
 
           <div className="image-field">
             <div className="image-label">
               <span>Photo or video of the issue</span>
-              <span className="image-hint">Photos up to 2 MB · Videos at least 5 seconds</span>
+              <span className="image-hint">Photos up to 2 MB · Videos 5 seconds to 50 MB</span>
             </div>
             <div className="image-actions">
               <button className="image-button" type="button" onClick={openCamera}>
@@ -461,13 +511,15 @@ function App() {
           </div>
 
           <p className="local-only-note">
-            Reports are stored in this browser only; server delivery is not configured.
+            {isSupabaseConfigured
+              ? 'Reports are stored in the reporting system. Staff notifications are not configured.'
+              : 'Backend setup is required before reports can be submitted. See the Supabase setup in README.md.'}
           </p>
           {submissionMessage && <p className="submission-message" role="status">{submissionMessage}</p>}
           {submissionError && <p className="submission-error" role="alert">{submissionError}</p>}
 
-          <button className="submit-button" type="submit">
-            Submit report
+          <button className="submit-button" type="submit" disabled={isSubmitting}>
+            {isSubmitting ? 'Submitting report…' : 'Submit report'}
             <span aria-hidden="true">→</span>
           </button>
         </form>

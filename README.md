@@ -1,32 +1,53 @@
-# React + TypeScript + Vite
+# Civic Report
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+A responsive React and TypeScript form for submitting community issue reports.
+Reports and optional photo/video attachments are stored in Supabase. The public
+form can submit reports but cannot read or manage submitted reports.
 
-Currently, two official plugins are available:
+## Supabase setup
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+1. Create a Supabase project.
+2. In the Supabase SQL Editor, run [`supabase/schema.sql`](./supabase/schema.sql).
+   It creates the reports table, anonymous submission access, a private media
+   bucket, and staff-only read/management policies. If you already ran an older
+   version, run the updated script again to add the staff dashboard setup.
+3. Copy `.env.example` to `.env.local` and fill in the project URL and the
+   project's publishable key (or legacy anon key).
+4. Install dependencies and start the app:
 
-## React Compiler
+   ```sh
+   npm install
+   npm run dev
+   ```
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+Never put a Supabase `service_role` key in this frontend or commit it to Git.
+The public form receives confirmation only after Supabase accepts the report
+and cannot read submitted reports.
 
-## Expanding the Oxlint configuration
+## Staff dashboard
 
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
+1. Create a staff account in **Supabase Dashboard → Authentication → Users**.
+   There is no public account registration in the app.
+2. Copy that user's UUID and add it to the private allowlist in the SQL Editor:
 
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+   ```sql
+   insert into public.staff_users (user_id)
+   values ('STAFF_USER_UUID')
+   on conflict (user_id) do nothing;
+   ```
+
+3. Open `/staff` in the app and sign in with that account. Only allowlisted
+   accounts can read reports or attachments, resolve reports, or restore them.
+   Resolved reports remain in the recycle bin for 30 days and are purged the
+   next time a staff member opens the dashboard after that period.
+
+## Development
+
+```sh
+npm run build
+npm run lint
 ```
 
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+Camera access requires browser permission and a secure context (HTTPS or
+localhost). Images are limited to 2 MB; videos must be at least 5 seconds and
+no larger than 50 MB.
