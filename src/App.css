@@ -728,8 +728,26 @@ textarea::placeholder {
   transform: translateY(-1px);
 }
 
+.submit-button:disabled {
+  cursor: wait;
+  opacity: 0.7;
+  transform: none;
+}
+
 .submit-button span {
   font-size: 18px;
+}
+
+.staff-entry {
+  color: #53665e;
+  font-size: 13px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.staff-entry:hover {
+  color: #244e43;
+  text-decoration: underline;
 }
 
 .video-open-label {
